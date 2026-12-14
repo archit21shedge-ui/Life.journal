@@ -1,0 +1,11 @@
+{
+  "name": "LIFE \u2014 Your Private Journal",
+  "short_name": "LIFE",
+  "description": "Your private offline personal journal",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f0e9",
+  "theme_color": "#252a32",
+  "icons": []
+}
