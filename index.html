@@ -85,6 +85,17 @@
         </div>
         <div id="entriesList" class="entries-list"></div>
       </section>
+
+      <section class="panel backup-panel">
+        <div class="eyebrow">KEEP YOUR MEMORIES SAFE</div>
+        <h2>Encrypted backup</h2>
+        <p>Create a password-protected backup file or restore an earlier LIFE backup. Keep the backup password separate from your LIFE password.</p>
+        <button id="exportBackupBtn" class="primary">Create encrypted backup</button>
+        <button id="restoreBackupBtn" class="secondary">Restore from backup</button>
+        <input id="backupFileInput" type="file" accept=".life-backup,application/json" hidden>
+        <p id="backupStatus" class="small muted" role="status" aria-live="polite"></p>
+      </section>
+
       <footer>Stored privately on this device · Keep a separate backup when available.</footer>
     </section>
   </main>

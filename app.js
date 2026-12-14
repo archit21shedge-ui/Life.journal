@@ -1,4 +1,6 @@
 const DB_NAME = "LIFE_private_journal";
+const BACKUP_FORMAT = "LIFE-ENCRYPTED-BACKUP";
+const BACKUP_ITERATIONS = 310000;
 const STORE = "records";
 const META = "meta";
 let db, cryptoKey, selectedMood = "", selectedFiles = [];
@@ -152,3 +154,128 @@ $("lockBtn").addEventListener("click",lock);
   try{await initialise()}catch(e){console.error(e);alert("LIFE couldn't open its local database in this browser. Try opening it in Chrome.") }
 })();
 if("serviceWorker" in navigator && location.protocol.startsWith("http"))window.addEventListener("load",()=>navigator.serviceWorker.register("./service-worker.js").catch(console.warn));
+
+
+// Encrypted backup: the entire database snapshot is encrypted with a separate
+// backup password. The journal's own encrypted records remain encrypted inside it.
+async function deriveBackupKey(password,salt){
+  const material=await crypto.subtle.importKey("raw",enc.encode(password),"PBKDF2",false,["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    {name:"PBKDF2",salt,iterations:BACKUP_ITERATIONS,hash:"SHA-256"},
+    material,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]
+  );
+}
+function readFileText(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result));
+    reader.onerror=()=>reject(reader.error||new Error("Could not read backup file."));
+    reader.readAsText(file);
+  });
+}
+async function exportEncryptedBackup(){
+  const status=$("backupStatus");
+  status.textContent="";
+  const password=prompt("Create a backup password (at least 12 characters). Keep it safe; it cannot be recovered.");
+  if(password===null)return;
+  if(password.length<12){status.textContent="Use a backup password with at least 12 characters.";return}
+  const confirmPassword=prompt("Enter the backup password again.");
+  if(confirmPassword===null)return;
+  if(password!==confirmPassword){status.textContent="The backup passwords did not match.";return}
+  try{
+    const records=await all(STORE);
+    const meta=await all(META);
+    const snapshot={
+      format:"LIFE-DATABASE-SNAPSHOT",
+      version:1,
+      createdAt:new Date().toISOString(),
+      records,
+      meta
+    };
+    const salt=crypto.getRandomValues(new Uint8Array(16));
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const key=await deriveBackupKey(password,salt);
+    const plain=enc.encode(JSON.stringify(snapshot));
+    const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,plain);
+    const envelope={
+      format:BACKUP_FORMAT,
+      version:1,
+      kdf:"PBKDF2-SHA-256",
+      iterations:BACKUP_ITERATIONS,
+      salt:b64(salt),
+      iv:b64(iv),
+      ciphertext:b64(ciphertext)
+    };
+    const blob=new Blob([JSON.stringify(envelope)],{type:"application/json"});
+    const filename=`LIFE-backup-${new Date().toISOString().slice(0,10)}.life-backup`;
+    const file=new File([blob],filename,{type:"application/json"});
+    if(navigator.share && navigator.canShare && navigator.canShare({files:[file]})){
+      await navigator.share({title:"LIFE encrypted backup",files:[file]});
+      status.textContent="Backup prepared. Save the backup file in a safe location.";
+    }else{
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement("a");a.href=url;a.download=filename;
+      document.body.appendChild(a);a.click();a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+      status.textContent="Backup created. Check your Downloads folder and keep the file safe.";
+    }
+  }catch(error){
+    console.error(error);
+    status.textContent="Backup could not be created. Check available storage and try again.";
+  }
+}
+async function replaceDatabase(records,meta){
+  await new Promise((resolve,reject)=>{
+    const transaction=db.transaction([STORE,META],"readwrite");
+    transaction.objectStore(STORE).clear();
+    transaction.objectStore(META).clear();
+    for(const record of records)transaction.objectStore(STORE).put(record);
+    for(const item of meta)transaction.objectStore(META).put(item);
+    transaction.oncomplete=resolve;
+    transaction.onerror=()=>reject(transaction.error||new Error("Database restore failed."));
+    transaction.onabort=()=>reject(transaction.error||new Error("Database restore was cancelled."));
+  });
+}
+async function restoreEncryptedBackup(file){
+  const status=$("backupStatus");
+  status.textContent="Checking encrypted backup…";
+  try{
+    if(file.size>150*1024*1024)throw new Error("This backup is larger than the current 150 MB safety limit.");
+    const envelope=JSON.parse(await readFileText(file));
+    if(envelope.format!==BACKUP_FORMAT||envelope.version!==1||envelope.kdf!=="PBKDF2-SHA-256")throw new Error("This is not a supported LIFE backup.");
+    if(envelope.iterations!==BACKUP_ITERATIONS)throw new Error("Unsupported backup encryption settings.");
+    const backupPassword=prompt("Enter the backup password.");
+    if(backupPassword===null){status.textContent="Restore cancelled.";return}
+    const backupKey=await deriveBackupKey(backupPassword,unb64(envelope.salt));
+    const plaintext=await crypto.subtle.decrypt(
+      {name:"AES-GCM",iv:unb64(envelope.iv)},backupKey,unb64(envelope.ciphertext)
+    );
+    const snapshot=JSON.parse(dec.decode(plaintext));
+    if(snapshot.format!=="LIFE-DATABASE-SNAPSHOT"||snapshot.version!==1||!Array.isArray(snapshot.records)||!Array.isArray(snapshot.meta))throw new Error("The backup contents are invalid.");
+    const security=snapshot.meta.find(item=>item.key==="security");
+    if(!security||!security.salt||!security.verifier)throw new Error("The backup does not contain LIFE security information.");
+    const journalPassword=prompt("Enter the LIFE journal password that was used when this backup was created.");
+    if(journalPassword===null){status.textContent="Restore cancelled.";return}
+    const restoredKey=await derive(journalPassword,unb64(security.salt));
+    const verifier=dec.decode(await decryptBytesWithKey(security.verifier,restoredKey));
+    if(verifier!=="LIFE journal password verified")throw new Error("The LIFE journal password is incorrect.");
+    if(!confirm(`Restore ${snapshot.records.length} memories from this backup? This will REPLACE all current LIFE data on this device.`)){status.textContent="Restore cancelled.";return}
+    await replaceDatabase(snapshot.records,snapshot.meta);
+    cryptoKey=restoredKey;
+    status.textContent=`Restored ${snapshot.records.length} memories successfully.`;
+    await renderEntries();
+  }catch(error){
+    console.error(error);
+    status.textContent=error.name==="OperationError"?"Backup password is incorrect or the backup file is damaged.":(error.message||"Restore failed.");
+  }
+}
+async function decryptBytesWithKey(payload,key){
+  return crypto.subtle.decrypt({name:"AES-GCM",iv:unb64(payload.iv)},key,unb64(payload.data));
+}
+$("exportBackupBtn").addEventListener("click",exportEncryptedBackup);
+$("restoreBackupBtn").addEventListener("click",()=>$("backupFileInput").click());
+$("backupFileInput").addEventListener("change",async event=>{
+  const file=event.target.files?.[0];
+  event.target.value="";
+  if(file)await restoreEncryptedBackup(file);
+});
